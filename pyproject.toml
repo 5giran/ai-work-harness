@@ -29,6 +29,11 @@ openai = [
 mcp = [
   "mcp>=1,<2",
 ]
+http = [
+  "fastapi>=0.115,<1",
+  "uvicorn>=0.30,<1",
+  "httpx>=0.27,<1",
+]
 dev = [
   "build>=1.2,<2",
   "mypy>=1.14,<2",
@@ -41,6 +46,7 @@ dev = [
 [project.scripts]
 ai-work-harness = "ai_work_harness.cli:main"
 ai-work-harness-mcp = "ai_work_harness.decision.mcp_server:main"
+ai-work-harness-http = "ai_work_harness.decision.http_api:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

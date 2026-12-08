@@ -11,12 +11,55 @@ AI Work Harness는 AI가 결정을 대신하게 하지 않는다. AI는 초안�
 확인하고 평가를 검토하며 최종 결정과 승인을 기록한다. 입력이나 기준이 바뀌면 이전 결정은
 조용히 재사용되지 않고 정확한 사유와 함께 stale 처리된다.
 
-[프로젝트 소개](#프로젝트-소개) · [빠른 시작](#빠른-시작) · [작동 방식](#작동-방식) ·
-[Advanced / Automation](#advanced--automation) · [검증](#검증) ·
+[한눈에 보기](#한눈에-보기) · [프로젝트 소개](#프로젝트-소개) · [빠른 시작](#빠른-시작) ·
+[작동 방식](#작동-방식) · [REST API와 Docker](#rest-api와-docker) · [검증](#검증) ·
 [프로젝트 이야기](docs/project-story.md)
 
 > 현재 버전은 `0.5.0` alpha다. 로컬 단일 운영자용 도구이며 사용자 인증, 서명 원장,
 > 악의적 로컬 재작성 방지 또는 production-ready 원격 서비스를 주장하지 않는다.
+
+## 한눈에 보기
+
+**한 줄 요약.** LLM이 후보를 평가하고 추천하게 하되, 문제 정의·기준 확정·최종 결정·승인은
+사람만 할 수 있게 코드로 막고, 기준이나 근거가 바뀌면 이전 승인을 자동으로 무효화한다.
+
+**30초 실행** (Docker, API 키 불필요)
+
+```bash
+docker build -t ai-work-harness-http .
+docker run --rm -p 127.0.0.1:8000:8000 ai-work-harness-http
+curl -s -X POST localhost:8000/v1/sessions -H 'content-type: application/json' \
+  -d '{"session_id":"demo","idempotency_key":"k1"}'
+# 전체 흐름 데모: python scripts/run_synthetic_decision_demo.py --test-operator --lang ko
+```
+
+**구조**
+
+```mermaid
+flowchart LR
+    CLI["CLI / guided TTY<br/>(사람 전용 gate 포함)"] --> SVC
+    REST["FastAPI REST<br/>(draft·read만)"] --> GATE
+    MCP["MCP stdio<br/>(draft·read만)"] --> GATE
+    GATE["허용 목록 +<br/>closed JSON Schema"] --> SVC
+    SVC["DecisionService<br/>상태 전이·stale 판정"] --> STORE["불변 snapshot 저장소<br/>SHA-256 · writer lock"]
+    SVC --> PROV["Provider port<br/>Fixture · OpenAI"]
+```
+
+**설계 결정과 이유**
+
+| 결정 | 이유 | 기록 |
+|---|---|---|
+| 사람의 확인·승인은 CLI에만 두고 REST·MCP·provider에서 제외 | AI나 원격 호출자가 승인을 만들 수 있으면 초안과 책임 있는 결정의 구분이 무너진다 | [ADR 0002](docs/adr/0002-human-gates-outside-agent-authority.md) |
+| DB 대신 내용 주소 기반 불변 snapshot | 승인이 정확히 어떤 근거·기준 bytes에 묶였는지 증명하고, 동시 쓰기와 중단에도 이전 상태를 보존한다 | [ADR 0001](docs/adr/0001-immutable-content-addressed-snapshots.md) |
+| 가중치 점수 대신 정성 비교 | 임의 가중합은 Must 기준 실패를 가리고 근거 없는 "수학적 우승자"를 만든다 | [ADR 0003](docs/adr/0003-qualitative-comparison.md) |
+| REST는 새 로직 없이 MCP와 같은 허용 목록·스키마를 재사용 | 진입점이 늘어도 권한 경계는 한 곳에서만 정의한다 | [`http_api.py`](src/ai_work_harness/decision/http_api.py) |
+| LLM 프레임워크(LangChain 등) 미사용 | 핵심 가치가 "모델 호출을 얼마나 좁게 통제하는가"라서, provider를 직접 구현해 입력·출력·외부 전송을 모두 검증 경계 안에 둔다 | [Provider policy](docs/provider-policy.md) |
+
+**검증.** PR마다 ruff, mypy, pytest(커버리지 90% 이상), wheel 설치 smoke, Docker 컨테이너
+상태 확인을 실행한다. live OpenAI 호출은 수동 workflow에서만 합성 데이터로 한다.
+
+**현재 상태와 한계.** `0.5.0` alpha, 로컬 단일 운영자용 개념 검증 단계다. 실제 조직의 업무 결정에
+적용한 사례는 아직 없고, REST API에는 인증이 없으며, 저장소는 로컬 파일 시스템만 지원한다.
 
 ## 프로젝트 소개
 
@@ -80,6 +123,7 @@ ID와 nonce를 내부 전달한다. 복잡한 raw protocol은 없애지 않고 �
 - Python 3.11/3.12, frozen dataclass, JSON Schema Draft 2020-12
 - RFC 8785 JCS, SHA-256 content-addressed object와 immutable snapshot 저장소
 - 선택적 OpenAI Responses API adapter와 공식 Python SDK 기반 stdio MCP
+- 선택적 FastAPI REST API와 Docker 이미지 (MCP와 같은 allowlist·schema 재사용)
 - Vite, Vanilla TypeScript, Ajv, Playwright 기반 read-only 오프라인 viewer
 
 ## 빠른 시작
@@ -190,6 +234,53 @@ pointer를 atomic replace한다. crash로 남은 미참조 object는 활성 상�
 정책 세부사항은 [Provider policy](docs/provider-policy.md)에 있다. PR CI는 live provider를
 호출하지 않으며, 수동 protected workflow만 합성 데이터로 한 번의 호출을 허용한다.
 
+## REST API와 Docker
+
+MCP와 같은 draft·read allowlist와 closed input schema를 HTTP로 노출한다. 사람의 확인·검토·최종
+결정·승인 endpoint는 없다. 이 단계는 로컬 CLI에서만 수행한다([ADR 0002](docs/adr/0002-human-gates-outside-agent-authority.md)).
+
+```bash
+.venv/bin/pip install -e '.[http]'
+AI_WORK_HARNESS_ROOT=/path/to/project .venv/bin/ai-work-harness-http   # 127.0.0.1:8000
+```
+
+| Method | Path | 동작 |
+|---|---|---|
+| `POST` | `/v1/sessions` | session 생성 (`session_id`, `idempotency_key`) |
+| `GET` | `/v1/sessions/{id}` | 현재 snapshot과 상태 |
+| `GET` | `/v1/sessions/{id}/sources` | 캡처된 근거 목록 |
+| `GET` | `/v1/sessions/{id}/sources/{source_id}?start_line=&end_line=` | 근거 일부 조회 |
+| `POST` | `/v1/sessions/{id}/{frame,candidates,criteria,evaluations,comparison,recommendation}` | draft 기록 (`expected_parent`, `idempotency_key` 필수) |
+| `GET` | `/v1/sessions/{id}/snapshots/{sha256}/verification` | snapshot 무결성 검증 |
+
+- 같은 `idempotency_key`의 같은 요청은 첫 결과를 그대로 반환하고, 다른 내용이면 `409`다.
+- `expected_parent`가 현재 snapshot과 다르면 `409`, 없는 session은 `404`, schema 위반은 `422`다.
+- OpenAPI 문서는 `/docs`에서 본다.
+
+```bash
+docker build -t ai-work-harness-http .
+docker run --rm -p 127.0.0.1:8000:8000 -v "$PWD/harness-data:/data" ai-work-harness-http
+```
+
+REST API에는 인증이 없다. 로컬 또는 신뢰된 내부망에서만 열고, 외부 공개 시에는 앞단에
+인증 proxy를 둔다. CI는 이미지를 빌드하고 `/healthz` 응답을 확인한다.
+
+### OpenAI 호환 endpoint(로컬·온프레미스 모델) 추가 방법
+
+현재 OpenAI adapter는 데이터 유출 경계를 위해 `https://api.openai.com/v1`만 허용한다. vLLM, Ollama
+같은 OpenAI 호환 서버의 Qwen·Gemma 등을 쓰려면 기존 검사를 완화하지 말고 **별도 provider**로 추가한다.
+
+1. `decision/providers.py`의 `EvaluationProvider`·`RecommendationProvider` Protocol을 구현하는
+   adapter를 만든다. 입력은 `FrozenDecisionContext`, 출력은 `EvaluationDraft`·`RecommendationDraft`다.
+   prompt는 `decision/prompts/`의 기존 버전을 재사용한다.
+2. 목적지는 설정값(예: `AI_WORK_HARNESS_COMPAT_BASE_URL`)으로 받되, 허용 host 목록과 비교해
+   동의 manifest에 그대로 표시한다. 목적지가 바뀌면 기존 동의는 stale 처리돼야 한다.
+3. `cli.py`의 `_provider_for`에 provider 이름(예: `openai-compatible`)을 등록하고, OpenAI와 같은
+   preview → `SEND <PROVIDER> <fingerprint>` 동의 흐름을 거치게 한다.
+4. 응답은 기존 closed schema와 candidate/criterion/evidence binding 검증을 그대로 통과해야
+   snapshot으로 commit된다. 모델이 달라도 검증 경계는 바뀌지 않는다.
+5. 테스트는 fake HTTP client로 목적지 검사, 동의 stale, schema 위반 응답 거부를 확인한다.
+
 ## Advanced / Automation
 
 guided UX는 기존 raw 계약 위에 놓인 adapter다. raw v2 CLI, JSON envelope, MCP와 v1은
@@ -278,7 +369,7 @@ Node 22에서 unit, production build와 Playwright Chromium E2E를 검증한다.
 현재 범위는 로컬 단일 운영자, UTF-8 text/Markdown 근거와 정성 비교다. SHA-256과 JCS는
 drift와 손상을 탐지하지만 작성자 신원이나 악의적인 전체 로컬 재작성을 증명하지 않는다.
 
-remote MCP, 인증·서명, DB/cloud backend, hosted viewer, RAG, multimodal, numeric scoring,
+remote MCP, REST API 인증, 서명, DB/cloud backend, hosted viewer, RAG, multimodal, numeric scoring,
 optimization, 자동 GC와 PyPI 배포는 범위 밖이다.
 
 ## License
