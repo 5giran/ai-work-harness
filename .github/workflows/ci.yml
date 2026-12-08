@@ -24,7 +24,7 @@ jobs:
       - name: Install development and optional integration contracts
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e '.[dev,openai,mcp]'
+          python -m pip install -e '.[dev,openai,mcp,http]'
           python -m pip check
       - name: Lint and format
         run: |
@@ -108,3 +108,20 @@ jobs:
         run: npx playwright install --with-deps chromium
       - name: Offline browser, tamper, and accessibility E2E
         run: npm run test:e2e
+
+  docker-http-smoke:
+    name: Docker REST API smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t ai-work-harness-http .
+      - name: Start container and probe health
+        run: |
+          docker run -d --name harness -p 127.0.0.1:8000:8000 ai-work-harness-http
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8000/healthz && exit 0
+            sleep 1
+          done
+          docker logs harness
+          exit 1

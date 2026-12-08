@@ -12,13 +12,58 @@ recommendation; a person confirms the decision contract, reviews important cells
 final decision, and approves it. When an input or criterion changes, the old decision is not
 silently reused: its downstream references are removed and the reason is recorded as stale.
 
-[Project overview](#project-overview) · [Quick start](#quick-start) · [Workflow](#workflow) ·
-[Advanced / Automation](#advanced--automation) · [Verification](#verification) ·
+[At a glance](#at-a-glance) · [Project overview](#project-overview) · [Quick start](#quick-start) ·
+[Workflow](#workflow) · [REST API and Docker](#rest-api-and-docker) · [Verification](#verification) ·
 [Project story](docs/project-story.md)
 
 > The current release is `0.5.0` alpha for one local operator. It does not claim identity
 > authentication, a signed ledger, protection against a malicious full local rewrite, or a
 > production-ready remote service.
+
+## At a glance
+
+**In one line.** Let an LLM evaluate and recommend, but enforce in code that only a person can frame
+the problem, fix the criteria, make the final decision, and approve it, and invalidate earlier
+approvals automatically when criteria or evidence change.
+
+**Run it in 30 seconds** (Docker, no API key needed)
+
+```bash
+docker build -t ai-work-harness-http .
+docker run --rm -p 127.0.0.1:8000:8000 ai-work-harness-http
+curl -s -X POST localhost:8000/v1/sessions -H 'content-type: application/json' \
+  -d '{"session_id":"demo","idempotency_key":"k1"}'
+# Full flow demo: python scripts/run_synthetic_decision_demo.py --test-operator --lang en
+```
+
+**Architecture**
+
+```mermaid
+flowchart LR
+    CLI["CLI / guided TTY<br/>(incl. human-only gates)"] --> SVC
+    REST["FastAPI REST<br/>(draft and read only)"] --> GATE
+    MCP["MCP stdio<br/>(draft and read only)"] --> GATE
+    GATE["Allowlist +<br/>closed JSON Schema"] --> SVC
+    SVC["DecisionService<br/>transitions and staleness"] --> STORE["Immutable snapshot store<br/>SHA-256 and writer lock"]
+    SVC --> PROV["Provider port<br/>Fixture and OpenAI"]
+```
+
+**Design decisions**
+
+| Decision | Why | Record |
+|---|---|---|
+| Human confirmation and approval live only in the CLI, not in REST, MCP, or providers | If an AI or remote caller could approve, drafts and accountable decisions would be indistinguishable | [ADR 0002](docs/adr/0002-human-gates-outside-agent-authority.md) |
+| Content-addressed immutable snapshots instead of a database | Prove which exact evidence and criteria bytes an approval is bound to, and keep prior state across concurrent writes and crashes | [ADR 0001](docs/adr/0001-immutable-content-addressed-snapshots.md) |
+| Qualitative comparison instead of weighted scores | Arbitrary weighted sums hide Must failures and imply an unjustified "mathematical winner" | [ADR 0003](docs/adr/0003-qualitative-comparison.md) |
+| REST adds no logic and reuses the MCP allowlist and schemas | More entry points, one place that defines authority | [`http_api.py`](src/ai_work_harness/decision/http_api.py) |
+| No LLM framework (LangChain etc.) | The point is how narrowly model calls are controlled, so providers are written directly with inputs, outputs, and outbound transfer inside the verification boundary | [Provider policy](docs/provider-policy.md) |
+
+**Verification.** Every PR runs ruff, mypy, pytest with a 90% coverage gate, a clean-wheel smoke
+test, and a Docker container health check. Live OpenAI calls run only in a manual workflow on
+synthetic data.
+
+**Status and limits.** `0.5.0` alpha for one local operator. The REST API has no authentication, and
+storage is the local file system only.
 
 ## Project overview
 
@@ -84,6 +129,7 @@ See [Project story](docs/project-story.md) for the longer history and claim boun
 - Python 3.11/3.12, frozen dataclasses, and JSON Schema Draft 2020-12
 - RFC 8785 JCS and a SHA-256 content-addressed object/immutable snapshot store
 - Optional OpenAI Responses API adapter and official-Python-SDK stdio MCP server
+- Optional FastAPI REST API and Docker image reusing the MCP allowlist and schemas
 - Read-only offline viewer built with Vite, Vanilla TypeScript, Ajv, and Playwright
 
 ## Quick start
@@ -198,6 +244,41 @@ Install only the integrations you need:
 
 See [Provider policy](docs/provider-policy.md). Pull-request CI never calls a live provider; a
 protected manual workflow allows one synthetic request.
+
+## REST API and Docker
+
+The REST API exposes the same draft/read allowlist and closed input schemas as MCP. There are no
+endpoints for human confirmation, review, final decision, or approval; those stay in the local CLI
+([ADR 0002](docs/adr/0002-human-gates-outside-agent-authority.md)).
+
+```bash
+.venv/bin/pip install -e '.[http]'
+AI_WORK_HARNESS_ROOT=/path/to/project .venv/bin/ai-work-harness-http   # 127.0.0.1:8000
+docker build -t ai-work-harness-http .
+docker run --rm -p 127.0.0.1:8000:8000 -v "$PWD/harness-data:/data" ai-work-harness-http
+```
+
+| Method | Path | Action |
+|---|---|---|
+| `POST` | `/v1/sessions` | Create a session (`session_id`, `idempotency_key`) |
+| `GET` | `/v1/sessions/{id}` | Current snapshot and status |
+| `GET` | `/v1/sessions/{id}/sources[/{source_id}?start_line=&end_line=]` | List sources or read an excerpt |
+| `POST` | `/v1/sessions/{id}/{frame,candidates,criteria,evaluations,comparison,recommendation}` | Record a draft (`expected_parent`, `idempotency_key` required) |
+| `GET` | `/v1/sessions/{id}/snapshots/{sha256}/verification` | Verify a snapshot |
+
+An exact idempotent replay returns the original result; a stale `expected_parent` or a reused key
+with different content returns `409`, a missing session `404`, and a schema violation `422`.
+The API has no authentication: bind it locally or put an authenticating proxy in front.
+
+### Adding an OpenAI-compatible endpoint (local or on-premises models)
+
+The OpenAI adapter only allows `https://api.openai.com/v1` as an outbound boundary. To use vLLM,
+Ollama, or another OpenAI-compatible server, add a **separate provider** instead of relaxing that check:
+implement the `EvaluationProvider`/`RecommendationProvider` protocols in `decision/providers.py`,
+take the destination from configuration and show it in the consent manifest (a changed destination
+makes consent stale), register the provider name in `cli.py:_provider_for` behind the same
+preview → `SEND <PROVIDER> <fingerprint>` flow, and keep the existing schema and binding checks before
+any snapshot commit. Test destination checks and schema-violating responses with a fake HTTP client.
 
 ## Advanced / Automation
 
