@@ -62,9 +62,8 @@ flowchart LR
 test, and a Docker container health check. Live OpenAI calls run only in a manual workflow on
 synthetic data.
 
-**Status and limits.** `0.5.0` alpha, a proof of concept for one local operator. It has not yet been
-applied to real organizational decisions, the REST API has no authentication, and storage is the
-local file system only.
+**Status and limits.** `0.5.0` alpha for one local operator. The REST API has no authentication, and
+storage is the local file system only.
 
 ## Project overview
 
